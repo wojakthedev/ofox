@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rubik's Cube — three.js</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(120% 120% at 50% 30%, #1c2334 0%, #0b0d13 60%, #07080c 100%);
+    color: #e8eaf0;
+  }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; }
+
+  .hud { position: fixed; z-index: 10; user-select: none; }
+  .panel {
+    background: rgba(15, 18, 26, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+  }
+
+  #top-panel { top: 18px; left: 18px; padding: 14px 18px; min-width: 165px; }
+  #top-panel h1 {
+    margin: 0 0 6px; font-size: 15px; font-weight: 700;
+    letter-spacing: 2.5px; text-transform: uppercase; color: #f3f5fa;
+  }
+  #moves { font-size: 13px; color: #9aa3b5; font-variant-numeric: tabular-nums; }
+  #solved {
+    display: inline-block; margin-top: 9px; padding: 3px 11px; border-radius: 999px;
+    background: rgba(46, 204, 113, 0.14); color: #3ae07b;
+    border: 1px solid rgba(46, 204, 113, 0.45);
+    font-size: 12px; font-weight: 600; letter-spacing: 0.5px;
+    opacity: 0; transform: scale(0.85); transition: opacity 0.25s, transform 0.25s;
+  }
+  #solved.show { opacity: 1; transform: scale(1); }
+
+  #bottom-panel { left: 50%; bottom: 22px; transform: translateX(-50%); padding: 12px 16px; text-align: center; }
+  #buttons { display: flex; gap: 10px; justify-content: center; }
+  button {
+    font: inherit; font-size: 14px; font-weight: 600; color: #e8eaf0;
+    background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 9px 22px; border-radius: 10px; cursor: pointer;
+    transition: background 0.15s, transform 0.05s, opacity 0.15s;
+  }
+  button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.17); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: 0.35; cursor: default; }
+  #hint { margin-top: 10px; font-size: 11.5px; color: #7c8496; letter-spacing: 0.3px; }
+  kbd {
+    font-family: inherit; font-size: 10.5px; background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.18); border-bottom-width: 2px;
+    border-radius: 5px; padding: 1px 5px;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app"></div>
+
+<div class="hud panel" id="top-panel">
+  <h1>Rubik's Cube</h1>
+  <div id="moves">Moves: 0</div>
+  <div id="solved">&#10003; Solved!</div>
+</div>
+
+<div class="hud panel" id="bottom-panel">
+  <div id="buttons">
+    <button id="shuffleBtn">Shuffle</button>
+    <button id="solveBtn" disabled>Solve</button>
+    <button id="resetBtn">Reset</button>
+  </div>
+  <div id="hint">
+    <kbd>U</kbd> <kbd>D</kbd> <kbd>L</kbd> <kbd>R</kbd> <kbd>F</kbd> <kbd>B</kbd> turn a face &middot;
+    hold <kbd>Shift</kbd> for counter-clockwise &middot; drag to orbit &middot; scroll to zoom
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+// ---------------------------------------------------------------- constants
+const CUBIE = 0.95;     // cubie body size (grid spacing is 1, leaving dark gaps)
+const STICKER = 0.84;   // sticker size on each face
+const TURN_MS = 250;    // animation time per quarter turn
+const COLORS = { U: 0xffffff, D: 0xffd500, R: 0xc41e3a, L: 0xff5800, F: 0x009e60, B: 0x0051ba };
+
+// face -> rotation axis, layer coordinate, and sign for a clockwise turn (viewed from outside)
+const FACES = {
+  U: { axis: 'y', layer:  1, cw: -1 },
+  D: { axis: 'y', layer: -1, cw: +1 },
+  R: { axis: 'x', layer:  1, cw: -1 },
+  L: { axis: 'x', layer: -1, cw: +1 },
+  F: { axis: 'z', layer:  1, cw: -1 },
+  B: { axis: 'z', layer: -1, cw: +1 },
+};
+
+// ------------------------------------------------------- renderer / scene
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x000000, 0); // let the CSS gradient show through
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.getElementById('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(4.4, 3.6, 5.4);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.enablePan = false;         // orbit + zoom only
+controls.minDistance = 4;
+controls.maxDistance = 16;
+
+// ------------------------------------------------------------------ lights
+scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x181a20, 0.55));
+
+const key = new THREE.DirectionalLight(0xffffff, 1.6);
+key.position.set(5, 8, 6);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.camera.left = key.shadow.camera.bottom = -7;
+key.shadow.camera.right = key.shadow.camera.top = 7;
+key.shadow.camera.near = 1;
+key.shadow.camera.far = 30;
+key.shadow.bias = -0.0004;
+key.shadow.normalBias = 0.02;
+scene.add(key);
+
+const fill = new THREE.DirectionalLight(0x88aaff, 0.35); // cool rim/fill from behind
+fill.position.set(-6, -3, -5);
+scene.add(fill);
+
+// invisible plane that only catches the cube's shadow
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.ShadowMaterial({ opacity: 0.35 }));
+ground.rotation.x = -Math.PI / 2;
+ground.position.y = -2.9;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// ------------------------------------------------------------------- cubies
+const bodyGeo = new RoundedBoxGeometry(CUBIE, CUBIE, CUBIE, 3, 0.06);
+const bodyMat = new THREE.MeshStandardMaterial({ color: 0x14161b, roughness: 0.5, metalness: 0.15 });
+
+// rounded-square shape shared by all stickers
+function roundedRectShape(size, r) {
+  const s = size / 2, shape = new THREE.Shape();
+  shape.moveTo(-s + r, -s);
+  shape.lineTo(s - r, -s);  shape.absarc(s - r, -s + r, r, -Math.PI / 2, 0, false);
+  shape.lineTo(s, s - r);   shape.absarc(s - r, s - r, r, 0, Math.PI / 2, false);
+  shape.lineTo(-s + r, s);  shape.absarc(-s + r, s - r, r, Math.PI / 2, Math.PI, false);
+  shape.lineTo(-s, -s + r); shape.absarc(-s + r, -s + r, r, Math.PI, Math.PI * 1.5, false);
+  return shape;
+}
+const stickerGeo = new THREE.ShapeGeometry(roundedRectShape(STICKER, 0.11), 8);
+const stickerMats = {};
+for (const [face, color] of Object.entries(COLORS))
+  stickerMats[face] = new THREE.MeshStandardMaterial({ color, roughness: 0.28, metalness: 0 });
+
+// where a sticker sits for each face, and how it is oriented
+const LIFT = CUBIE / 2 + 0.002;
+const FACE_PLACEMENT = {
+  R: { pos: [ LIFT, 0, 0], rot: [0,  Math.PI / 2, 0] },
+  L: { pos: [-LIFT, 0, 0], rot: [0, -Math.PI / 2, 0] },
+  U: { pos: [0,  LIFT, 0], rot: [-Math.PI / 2, 0, 0] },
+  D: { pos: [0, -LIFT, 0], rot: [ Math.PI / 2, 0, 0] },
+  F: { pos: [0, 0,  LIFT], rot: [0, 0, 0] },
+  B: { pos: [0, 0, -LIFT], rot: [0, Math.PI, 0] },
+};
+
+function addSticker(cubie, face) {
+  const p = FACE_PLACEMENT[face];
+  const s = new THREE.Mesh(stickerGeo, stickerMats[face]);
+  s.position.set(...p.pos);
+  s.rotation.set(...p.rot);
+  s.receiveShadow = true;
+  cubie.add(s);
+}
+
+const cubies = [];
+for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) {
+  const cubie = new THREE.Group();
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  body.castShadow = body.receiveShadow = true;
+  cubie.add(body);
+  if (x ===  1) addSticker(cubie, 'R');  // sticker only on exposed faces
+  if (x === -1) addSticker(cubie, 'L');
+  if (y ===  1) addSticker(cubie, 'U');
+  if (y === -1) addSticker(cubie, 'D');
+  if (z ===  1) addSticker(cubie, 'F');
+  if (z === -1) addSticker(cubie, 'B');
+  cubie.position.set(x, y, z);
+  cubie.userData.home = new THREE.Vector3(x, y, z); // for the solved check + reset
+  scene.add(cubie);
+  cubies.push(cubie);
+}
+
+// ------------------------------------------------- move queue and animation
+const queue = [];    // pending moves: { move, record }
+const history = [];  // every recorded move, so Solve can play them back inverted
+let turn = null;     // active animation: { pivot, move, start }
+let moveCount = 0;
+
+const movesEl = document.getElementById('moves');
+const solvedEl = document.getElementById('solved');
+const shuffleBtn = document.getElementById('shuffleBtn');
+const solveBtn = document.getElementById('solveBtn');
+const resetBtn = document.getElementById('resetBtn');
+
+const easeInOutCubic = t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
+function enqueue(move, record) {
+  if (queue.length > 60) return; // safety cap against input spam
+  queue.push({ move, record });
+  pump();
+}
+
+// start the next queued move whenever nothing is animating
+function pump() {
+  if (turn || queue.length === 0) { updateUI(); return; }
+  const { move, record } = queue.shift();
+  if (record) history.push(move);
+  startTurn(move);
+}
+
+// attach the 9 cubies of the target layer to a temporary pivot and rotate it
+function startTurn(move) {
+  const pivot = new THREE.Group();
+  scene.add(pivot);
+  for (const c of cubies)
+    if (Math.round(c.position[move.axis]) === move.layer) pivot.attach(c);
+  turn = { pivot, move, start: performance.now() };
+  updateUI();
+}
+
+// runs every frame while a turn is active
+function stepTurn(now) {
+  const t = Math.min((now - turn.start) / TURN_MS, 1);
+  turn.pivot.rotation[turn.move.axis] = turn.move.dir * (Math.PI / 2) * easeInOutCubic(t);
+  if (t === 1) finishTurn();
+}
+
+// put cubies back into the scene, snapped exactly to the grid
+function finishTurn() {
+  const { pivot, move } = turn;
+  pivot.rotation[move.axis] = move.dir * (Math.PI / 2); // exact final angle
+  pivot.updateMatrixWorld(true);
+  for (const c of [...pivot.children]) {
+    scene.attach(c);
+    snapCubie(c);
+  }
+  scene.remove(pivot);
+  turn = null;
+  moveCount++;
+  movesEl.textContent = `Moves: ${moveCount}`;
+  updateUI();
+  pump(); // chain the next queued move
+}
+
+function snapCubie(c) {
+  c.position.set(Math.round(c.position.x), Math.round(c.position.y), Math.round(c.position.z));
+  const m = new THREE.Matrix4().makeRotationFromQuaternion(c.quaternion);
+  m.elements.forEach((v, i) => (m.elements[i] = Math.round(v))); // axis-align the rotation
+  c.quaternion.setFromRotationMatrix(m);
+}
+
+// solved = every cubie home; non-center cubies must also be unrotated
+function isSolved() {
+  for (const c of cubies) {
+    const h = c.userData.home;
+    if (Math.abs(c.position.x - h.x) > 1e-4 ||
+        Math.abs(c.position.y - h.y) > 1e-4 ||
+        Math.abs(c.position.z - h.z) > 1e-4) return false;
+    const zeros = (h.x === 0) + (h.y === 0) + (h.z === 0);
+    if (zeros < 2 && Math.abs(Math.abs(c.quaternion.w) - 1) > 1e-4) return false;
+  }
+  return true;
+}
+
+function updateUI() {
+  const busy = !!turn || queue.length > 0;
+  shuffleBtn.disabled = busy;
+  solveBtn.disabled = busy || history.length === 0;
+  solvedEl.classList.toggle('show', moveCount > 0 && !busy && isSolved());
+}
+
+// ------------------------------------------------------------------ actions
+shuffleBtn.addEventListener('click', () => {
+  if (turn || queue.length) return;
+  const keys = Object.keys(FACES);
+  let prev = null;
+  for (let i = 0; i < 20; i++) {
+    let f;
+    do { f = keys[Math.floor(Math.random() * 6)]; } while (f === prev); // no same face twice in a row
+    prev = f;
+    const def = FACES[f];
+    enqueue({ axis: def.axis, layer: def.layer, dir: def.cw * (Math.random() < 0.5 ? 1 : -1) }, true);
+  }
+});
+
+solveBtn.addEventListener('click', () => {
+  if (turn || queue.length || !history.length) return;
+  const inverse = history.splice(0).reverse().map(m => ({ ...m, dir: -m.dir }));
+  for (const m of inverse) enqueue(m, false); // not recorded, or we could never finish solving
+});
+
+resetBtn.addEventListener('click', () => {
+  queue.length = 0;
+  history.length = 0;
+  if (turn) { // cancel a turn mid-flight
+    for (const c of [...turn.pivot.children]) scene.attach(c);
+    scene.remove(turn.pivot);
+    turn = null;
+  }
+  for (const c of cubies) { // snap straight back to the solved state
+    c.position.copy(c.userData.home);
+    c.quaternion.set(0, 0, 0, 1);
+  }
+  moveCount = 0;
+  movesEl.textContent = 'Moves: 0';
+  updateUI();
+});
+
+// U D L R F B = clockwise; holding Shift makes it counter-clockwise
+window.addEventListener('keydown', e => {
+  if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+  const def = FACES[e.key.toUpperCase()];
+  if (!def) return;
+  enqueue({ axis: def.axis, layer: def.layer, dir: def.cw * (e.shiftKey ? -1 : 1) }, true);
+});
+
+// ------------------------------------------------------------- resize / loop
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+renderer.setAnimationLoop(now => {
+  if (turn) stepTurn(now);
+  controls.update();
+  renderer.render(scene, camera);
+});
+
+updateUI();
+</script>
+</body>
+</html>
